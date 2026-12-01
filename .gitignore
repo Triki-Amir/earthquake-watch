@@ -1,0 +1,49 @@
+# --- Secrets & credentials ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.ppk
+.aws/
+credentials
+secrets.*
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+# --- Local data & model artifacts ---
+*.csv
+*.parquet
+*.pkl
+*.joblib
+data/
+models/
+
+# --- Unzipped app (app.zip is the deployable artifact) ---
+app/
+
+# --- Office temp / lock files ---
+~$*
+
+# --- Editors & OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Claude Code local settings ---
+.claude/settings.local.json
