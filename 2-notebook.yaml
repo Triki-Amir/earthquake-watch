@@ -1,0 +1,25 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Earthquake Watch - Part 2: SageMaker notebook to train the ML model.
+  ml.t3.medium.
+
+Parameters:
+  LabRoleName:
+    Type: String
+    Default: LabRole
+    Description: Existing IAM role used by the notebook (LabRole in AWS Academy).
+
+Resources:
+  Notebook:
+    Type: AWS::SageMaker::NotebookInstance
+    Properties:
+      NotebookInstanceName: quake-notebook
+      InstanceType: ml.t3.medium
+      VolumeSizeInGB: 5
+      RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}"
+      DirectInternetAccess: Enabled
+
+Outputs:
+  NotebookName:
+    Description: Open it from the SageMaker console > Notebooks > Open JupyterLab
+    Value: !GetAtt Notebook.NotebookInstanceName

@@ -1,0 +1,125 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Earthquake Watch - Part 3: web app (dashboard + ML prediction + AI assistant) on one small EC2 server.
+  The stack waits until the app really answers, so CREATE_COMPLETE means the site is ready (about 6 minutes).
+
+Parameters:
+  AppPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 6
+    AllowedPattern: "[A-Za-z0-9]+"
+    ConstraintDescription: At least 6 characters, letters and numbers only.
+    Description: Password to open the web app (letters and numbers only, at least 6).
+  LlmProvider:
+    Type: String
+    Default: gemini
+    AllowedValues: [gemini, groq, bedrock]
+    Description: Who runs the AI model. gemini (free Google API key), groq (free Groq API key), or bedrock (only if your lab allows it).
+  LlmModel:
+    Type: String
+    Default: gemini-2.5-flash
+    Description: Model name that worked in your CloudShell test (step 5). Examples - gemini-2.5-flash, openai/gpt-oss-120b, amazon.nova-lite-v1:0
+  LlmApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Your free API key (Gemini or Groq), pasted as is. Leave empty for bedrock.
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small]
+    Description: t3.small (about 0.02 USD per hour) is recommended.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 image (leave as is).
+
+Resources:
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Earthquake Watch web app - port 8501 (Streamlit)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8501
+          ToPort: 8501
+          CidrIp: 0.0.0.0/0
+          Description: Web app (protected by the app password)
+
+  WebServer:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT20M
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: LabInstanceProfile
+      SecurityGroupIds:
+        - !GetAtt WebSecurityGroup.GroupId
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 16
+            VolumeType: gp3
+      Tags:
+        - Key: Name
+          Value: quake-webapp
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          signal() { /opt/aws/bin/cfn-signal -e "$1" --stack ${AWS::StackName} --resource WebServer --region ${AWS::Region} || true; }
+          dnf install -y aws-cfn-bootstrap
+          trap 'signal 1' ERR
+
+          dnf install -y python3.11 python3.11-pip unzip
+          mkdir -p /opt/quake && cd /opt/quake
+          aws s3 cp s3://quake-data-${AWS::AccountId}-${AWS::Region}/app/app.zip app.zip --region ${AWS::Region}
+          rm -rf app && unzip -o app.zip -d app
+          python3.11 -m venv venv
+          venv/bin/pip install --upgrade pip
+          venv/bin/pip install -r app/requirements.txt
+
+          LLM_KEY=$(printf '%s' '${LlmApiKey}' | tr -d '[:space:]')
+          cat > /opt/quake/app.env <<EOF
+          AWS_REGION=${AWS::Region}
+          BUCKET=quake-data-${AWS::AccountId}-${AWS::Region}
+          ATHENA_WORKGROUP=quake-workgroup
+          LLM_PROVIDER=${LlmProvider}
+          LLM_MODEL=${LlmModel}
+          LLM_API_KEY=$LLM_KEY
+          APP_PASSWORD=${AppPassword}
+          EOF
+          chmod 600 /opt/quake/app.env
+
+          cat > /etc/systemd/system/quake.service <<'EOF'
+          [Unit]
+          Description=Earthquake Watch web app
+          After=network-online.target
+          [Service]
+          WorkingDirectory=/opt/quake/app
+          EnvironmentFile=/opt/quake/app.env
+          ExecStart=/opt/quake/venv/bin/streamlit run app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --browser.gatherUsageStats false
+          Restart=always
+          RestartSec=5
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now quake
+
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8501/_stcore/health; then signal 0; exit 0; fi
+            sleep 5
+          done
+          signal 1
+
+Outputs:
+  AppURL:
+    Description: Open this address in your browser (it changes if you stop and start the server)
+    Value: !Sub "http://${WebServer.PublicDnsName}:8501"
+  InstanceId:
+    Value: !Ref WebServer

@@ -1,0 +1,350 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Earthquake Watch - Part 1: data pipeline.
+  USGS API -> Lambda (every 5 min) -> Firehose -> S3 -> Glue Data Catalog -> Athena.
+  Also creates a "backfill" Lambda that loads historical earthquakes (2015 -> today).
+  Made for AWS Academy Learner Lab: uses the existing LabRole, creates no IAM role.
+
+Parameters:
+  LabRoleName:
+    Type: String
+    Default: LabRole
+    Description: Existing IAM role used by Lambda, Firehose and Glue (LabRole in AWS Academy).
+
+Resources:
+  # ---------------- Storage ----------------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "quake-data-${AWS::AccountId}-${AWS::Region}"
+      LifecycleConfiguration:
+        Rules:
+          - Id: delete-old-athena-results
+            Status: Enabled
+            Prefix: athena-results/
+            ExpirationInDays: 7
+          - Id: delete-firehose-errors
+            Status: Enabled
+            Prefix: errors/
+            ExpirationInDays: 7
+
+  # ---------------- Real-time ingestion ----------------
+  DeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: quake-stream
+      DeliveryStreamType: DirectPut
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt DataBucket.Arn
+        RoleARN: !Sub "arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}"
+        Prefix: raw/
+        ErrorOutputPrefix: errors/
+        CompressionFormat: UNCOMPRESSED
+        BufferingHints:
+          IntervalInSeconds: 60
+          SizeInMBs: 1
+
+  IngestionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/quake-ingestion
+      RetentionInDays: 7
+
+  IngestionFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: IngestionLogGroup
+    Properties:
+      FunctionName: quake-ingestion
+      Description: Every 5 minutes, reads the last hour of earthquakes from USGS and sends them to Firehose.
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 30
+      MemorySize: 128
+      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}"
+      Environment:
+        Variables:
+          STREAM_NAME: !Ref DeliveryStream
+      Code:
+        ZipFile: |
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+          import boto3
+
+          FEED = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_hour.geojson"
+          firehose = boto3.client("firehose")
+
+          def fmt(ms):
+              return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+          def to_row(f):
+              p = f["properties"]
+              lon, lat, depth = f["geometry"]["coordinates"][:3]
+              return {"id": f["id"], "magnitude": p.get("mag"), "place": p.get("place"),
+                      "event_time": fmt(p["time"]), "updated": fmt(p.get("updated") or p["time"]),
+                      "latitude": lat, "longitude": lon, "depth_km": depth,
+                      "tsunami": p.get("tsunami"), "significance": p.get("sig"),
+                      "alert": p.get("alert"), "felt": p.get("felt"),
+                      "event_type": p.get("type"), "mag_type": p.get("magType")}
+
+          def lambda_handler(event, context):
+              with urllib.request.urlopen(FEED, timeout=15) as r:
+                  features = json.loads(r.read()).get("features", [])
+              records = [{"Data": (json.dumps(to_row(f)) + "\n").encode()} for f in features]
+              sent = 0
+              for i in range(0, len(records), 500):
+                  batch = records[i:i + 500]
+                  res = firehose.put_record_batch(DeliveryStreamName=os.environ["STREAM_NAME"], Records=batch)
+                  sent += len(batch) - res["FailedPutCount"]
+              print(f"{sent} earthquakes sent to Firehose")
+              return {"statusCode": 200, "sent": sent}
+
+  ScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: quake-every-5-minutes
+      Description: Runs the ingestion Lambda every 5 minutes.
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - Id: ingestion-lambda
+          Arn: !GetAtt IngestionFunction.Arn
+
+  SchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IngestionFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduleRule.Arn
+
+  # ---------------- Historical data (run once by hand) ----------------
+  BackfillLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/quake-backfill
+      RetentionInDays: 7
+
+  BackfillFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BackfillLogGroup
+    Properties:
+      FunctionName: quake-backfill
+      Description: Run ONCE by hand. Downloads all magnitude 5+ earthquakes since 2015 into S3 history/.
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 900
+      MemorySize: 512
+      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}"
+      Environment:
+        Variables:
+          BUCKET: !Ref DataBucket
+          START_YEAR: "2015"
+          MIN_MAGNITUDE: "5"
+      Code:
+        ZipFile: |
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+          import boto3
+
+          API = ("https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
+                 "&starttime={y}-01-01&endtime={n}-01-01&minmagnitude={m}&orderby=time-asc")
+          s3 = boto3.client("s3")
+
+          def fmt(ms):
+              return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+          def to_row(f):
+              p = f["properties"]
+              lon, lat, depth = f["geometry"]["coordinates"][:3]
+              return {"id": f["id"], "magnitude": p.get("mag"), "place": p.get("place"),
+                      "event_time": fmt(p["time"]), "updated": fmt(p.get("updated") or p["time"]),
+                      "latitude": lat, "longitude": lon, "depth_km": depth,
+                      "tsunami": p.get("tsunami"), "significance": p.get("sig"),
+                      "alert": p.get("alert"), "felt": p.get("felt"),
+                      "event_type": p.get("type"), "mag_type": p.get("magType")}
+
+          def lambda_handler(event, context):
+              first = int(os.environ.get("START_YEAR", "2015"))
+              last = datetime.now(timezone.utc).year
+              total, per_year = 0, {}
+              for y in range(first, last + 1):
+                  url = API.format(y=y, n=y + 1, m=os.environ.get("MIN_MAGNITUDE", "5"))
+                  with urllib.request.urlopen(url, timeout=120) as r:
+                      features = json.loads(r.read()).get("features", [])
+                  body = "".join(json.dumps(to_row(f)) + "\n" for f in features)
+                  s3.put_object(Bucket=os.environ["BUCKET"], Key=f"history/quakes_{y}.json", Body=body.encode())
+                  per_year[y] = len(features)
+                  total += len(features)
+                  print(f"{y}: {len(features)} earthquakes saved")
+              print(f"DONE: {total} earthquakes saved in s3://{os.environ['BUCKET']}/history/")
+              return {"statusCode": 200, "total": total, "per_year": per_year}
+
+  # ---------------- Data catalog (Glue) ----------------
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: quakedb
+        Description: Earthquake Watch database
+
+  RawTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref GlueDatabase
+      TableInput:
+        Name: raw
+        Description: Real-time earthquakes written by Firehose (one JSON per line)
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: json
+        StorageDescriptor:
+          Location: !Sub "s3://${DataBucket}/raw/"
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+            Parameters:
+              ignore.malformed.json: "true"
+          Columns:
+            - { Name: id, Type: string }
+            - { Name: magnitude, Type: double }
+            - { Name: place, Type: string }
+            - { Name: event_time, Type: string }
+            - { Name: updated, Type: string }
+            - { Name: latitude, Type: double }
+            - { Name: longitude, Type: double }
+            - { Name: depth_km, Type: double }
+            - { Name: tsunami, Type: int }
+            - { Name: significance, Type: int }
+            - { Name: alert, Type: string }
+            - { Name: felt, Type: int }
+            - { Name: event_type, Type: string }
+            - { Name: mag_type, Type: string }
+
+  HistoryTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref GlueDatabase
+      TableInput:
+        Name: history
+        Description: Historical earthquakes (magnitude 5+, since 2015) written by the backfill Lambda
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: json
+        StorageDescriptor:
+          Location: !Sub "s3://${DataBucket}/history/"
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+            Parameters:
+              ignore.malformed.json: "true"
+          Columns:
+            - { Name: id, Type: string }
+            - { Name: magnitude, Type: double }
+            - { Name: place, Type: string }
+            - { Name: event_time, Type: string }
+            - { Name: updated, Type: string }
+            - { Name: latitude, Type: double }
+            - { Name: longitude, Type: double }
+            - { Name: depth_km, Type: double }
+            - { Name: tsunami, Type: int }
+            - { Name: significance, Type: int }
+            - { Name: alert, Type: string }
+            - { Name: felt, Type: int }
+            - { Name: event_type, Type: string }
+            - { Name: mag_type, Type: string }
+
+  # ---------------- Athena ----------------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: quake-workgroup
+      Description: Earthquake Watch queries (max 1 GB scanned per query to protect the budget)
+      RecursiveDeleteOption: true
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        BytesScannedCutoffPerQuery: 1073741824
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${DataBucket}/athena-results/"
+
+  CreateViewQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 1 - Create the quakes view (run once)
+      Description: Joins real-time and historical data and keeps only the latest version of each earthquake.
+      Database: !Ref GlueDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        CREATE OR REPLACE VIEW quakedb.quakes AS
+        SELECT id, magnitude, place,
+               CAST(event_time AS timestamp) AS event_time,
+               latitude, longitude, depth_km, tsunami, significance,
+               alert, felt, event_type, mag_type
+        FROM (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY updated DESC) AS rn
+          FROM (
+            SELECT id, magnitude, place, event_time, updated, latitude, longitude, depth_km,
+                   tsunami, significance, alert, felt, event_type, mag_type
+            FROM quakedb.raw
+            UNION ALL
+            SELECT id, magnitude, place, event_time, updated, latitude, longitude, depth_km,
+                   tsunami, significance, alert, felt, event_type, mag_type
+            FROM quakedb.history
+          )
+        )
+        WHERE rn = 1 AND id IS NOT NULL AND magnitude IS NOT NULL
+
+  CountQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 2 - Count earthquakes per year
+      Database: !Ref GlueDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        SELECT year(event_time) AS year, COUNT(*) AS earthquakes, MAX(magnitude) AS strongest
+        FROM quakedb.quakes
+        GROUP BY year(event_time)
+        ORDER BY year DESC
+
+  Top10Query:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 3 - Top 10 strongest earthquakes
+      Database: !Ref GlueDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        SELECT event_time, magnitude, place, depth_km, tsunami
+        FROM quakedb.quakes
+        ORDER BY magnitude DESC
+        LIMIT 10
+
+  LatestQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 4 - Latest real-time earthquakes
+      Database: !Ref GlueDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        SELECT event_time, magnitude, place
+        FROM quakedb.quakes
+        ORDER BY event_time DESC
+        LIMIT 20
+
+Outputs:
+  BucketName:
+    Description: S3 bucket that stores all the data
+    Value: !Ref DataBucket
+  IngestionFunction:
+    Value: !Ref IngestionFunction
+  BackfillFunction:
+    Description: Run this Lambda ONCE with the Test button to load the history
+    Value: !Ref BackfillFunction
+  AthenaWorkGroup:
+    Value: !Ref AthenaWorkGroup
+  GlueDatabase:
+    Value: !Ref GlueDatabase
